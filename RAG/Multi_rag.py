@@ -1,73 +1,59 @@
+import streamlit as st
 from pathlib import Path
+import os
+
+from dotenv import load_dotenv
+
 from langchain_community.document_loaders import PyPDFLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_openai import OpenAIEmbeddings, ChatOpenAI
 from langchain_community.vectorstores import FAISS
 from langchain_core.prompts import ChatPromptTemplate
 
-import os
 
-from dotenv import load_dotenv
+# ==========================================
+# STEP 1: PAGE CONFIGURATION
+# ==========================================
+
+st.set_page_config(
+    page_title="Multi-PDF RAG Assistant",
+    page_icon="📚",
+    layout="wide"
+)
+
+st.title("📚 Multi-PDF RAG Assistant")
+
+st.write("Ask questions based on your PDF documents.")
+
+
+# ==========================================
+# STEP 2: LOAD ENVIRONMENT VARIABLES
+# ==========================================
 
 load_dotenv()
 
 api_key = os.getenv("OPENAI_API_KEY")
 
 if not api_key:
-    raise ValueError("OPENAI_API_KEY not found in environment variables.")
+    st.error("OPENAI_API_KEY not found in .env file.")
+    st.stop()
 
-
-# Step 1: Locate PDF folder
-pdf_folder = Path(__file__).resolve().parent / "Data"
-
-print(f"PDF folder path: {pdf_folder}")
-
-# Step 2: Find all PDFs
-pdf_files = sorted(pdf_folder.glob("*.pdf"))
-
-print(f"Found {len(pdf_files)} PDF files:")
-
-documents = []
-
-# Step 4: Load each PDF
-for pdf_file in pdf_files:
-
-    print(f"Loading: {pdf_file.name}")
-
-    loader = PyPDFLoader(str(pdf_file))
-
-    pages = loader.load()
-
-    documents.extend(pages)
-
-
-# Step 5: Display results
-print(f"\nTotal documents loaded: {len(documents)}")
-
-if documents:
-
-    print("\nFirst document content:")
-
-    print(documents[0].page_content[:500])
-
-    print("\nMetadata:")
-
-    print(documents[0].metadata)
-
-else:
-
-    print("No PDF documents were loaded.")
-
-
-# NEXT STEP 2: Initialize the text splitter with chunk size and overlap
-
-text_splitter = RecursiveCharacterTextSplitter(
-    chunk_size=1000,
-    chunk_overlap=200
-)
 
 # ==========================================
-# STEP 3: INITIALIZE EMBEDDING MODEL
+# STEP 3: DEFINE FOLDER PATHS
+# ==========================================
+
+base_folder = Path(__file__).resolve().parent
+
+pdf_folder = base_folder / "Data"
+
+index_folder = base_folder / "faiss_index"
+
+pdf_files = sorted(pdf_folder.glob("*.pdf"))
+
+
+# ==========================================
+# STEP 4: INITIALIZE MODELS
 # ==========================================
 
 embeddings = OpenAIEmbeddings(
@@ -75,222 +61,154 @@ embeddings = OpenAIEmbeddings(
     api_key=api_key
 )
 
-# ==========================================
-# STEP 5: LOAD EXISTING FAISS INDEX
-# ==========================================
-
-vectorstore = None
-
-indexed_files = set()
-
-index_folder = Path("C:/Users/raghu/GenAI_Program/GenAI/RAG/faiss_index")
-index_file = Path("C:/Users/raghu/GenAI_Program/GenAI/RAG/faiss_index/index.faiss")
-metadata_file = Path("C:/Users/raghu/GenAI_Program/GenAI/RAG/faiss_index/index.pkl")
-
-if index_file.exists() and metadata_file.exists():
-
-    print("Existing FAISS index found.")
-
-    # Only load an index created by you and fully trusted.
-    vectorstore = FAISS.load_local(
-        str(index_folder),
-        embeddings,
-        allow_dangerous_deserialization=True
-    )
-
-    # Get filenames already stored in FAISS
-    for doc in vectorstore.docstore._dict.values():
-
-        source = doc.metadata.get("source")
-
-        if source:
-            indexed_files.add(Path(source).name)
-
-    print("Previously indexed PDFs:", len(indexed_files))
-
-else:
-
-    print("No existing FAISS index found.")
-    print("A new FAISS index will be created.")
-
-# ==========================================
-# STEP 6: FIND NEW PDF FILES
-# ==========================================
-
-pdf_files = sorted(pdf_folder.glob("*.pdf"))
-
-new_documents = []
-
-new_files = []
-
-for pdf_file in pdf_files:
-
-    if pdf_file.name in indexed_files:
-
-        print(f"Skipping existing PDF: {pdf_file.name}")
-
-        continue
-
-    print(f"Processing new PDF: {pdf_file.name}")
-
-    # Load PDF using LangChain
-    loader = PyPDFLoader(str(pdf_file))
-
-    pages = loader.load()
-
-    # Add pages to our document collection
-    new_documents.extend(pages)
-
-    new_files.append(pdf_file.name)
+llm = ChatOpenAI(
+    model="gpt-4o-mini",
+    temperature=0,
+    api_key=api_key
+)
 
 
 # ==========================================
-# STEP 7: SPLIT NEW DOCUMENTS INTO CHUNKS
+# STEP 5: LOAD OR CREATE FAISS
 # ==========================================
 
-if new_documents:
+def load_vectorstore():
 
-    print("\nSplitting new documents into chunks...")
+    vectorstore = None
 
-    new_chunks = text_splitter.split_documents(
-        new_documents
-    )
+    indexed_files = set()
 
-    # Remove empty chunks
-    new_chunks = [
-        chunk
-        for chunk in new_chunks
-        if chunk.page_content.strip()
-    ]
+    index_file = index_folder / "index.faiss"
 
-    print("New chunks created:", len(new_chunks))
+    metadata_file = index_folder / "index.pkl"
+
+    if index_file.exists() and metadata_file.exists():
+
+        # Only load indexes that you created and trust.
+        vectorstore = FAISS.load_local(
+            str(index_folder),
+            embeddings,
+            allow_dangerous_deserialization=True
+        )
+
+        for doc in vectorstore.docstore._dict.values():
+
+            source = doc.metadata.get("source")
+
+            if source:
+                indexed_files.add(Path(source).name)
+
+    return vectorstore, indexed_files
 
 
-    # ======================================
-    # STEP 8: CREATE OR UPDATE FAISS
-    # ======================================
+# ==========================================
+# STEP 6: PROCESS NEW PDF FILES
+# ==========================================
 
-    if new_chunks:
+def process_pdfs():
 
-        if vectorstore is None:
+    vectorstore, indexed_files = load_vectorstore()
 
-            print("\nCreating new FAISS index...")
+    new_documents = []
 
-            vectorstore = FAISS.from_documents(
-                documents=new_chunks,
-                embedding=embeddings
+    for pdf_file in pdf_files:
+
+        if pdf_file.name in indexed_files:
+            continue
+
+        loader = PyPDFLoader(str(pdf_file))
+
+        pages = loader.load()
+
+        new_documents.extend(pages)
+
+    if new_documents:
+
+        text_splitter = RecursiveCharacterTextSplitter(
+            chunk_size=1000,
+            chunk_overlap=200
+        )
+
+        chunks = text_splitter.split_documents(
+            new_documents
+        )
+
+        chunks = [
+            chunk for chunk in chunks
+            if chunk.page_content.strip()
+        ]
+
+        if chunks:
+
+            if vectorstore is None:
+
+                vectorstore = FAISS.from_documents(
+                    documents=chunks,
+                    embedding=embeddings
+                )
+
+            else:
+
+                vectorstore.add_documents(chunks)
+
+            vectorstore.save_local(
+                str(index_folder)
             )
 
-        else:
-
-            print("\nAdding documents to existing FAISS index...")
-
-            vectorstore.add_documents(new_chunks)
+    return vectorstore
 
 
-        # ==================================
-        # STEP 9: SAVE UPDATED FAISS INDEX
-        # ==================================
+# ==========================================
+# STEP 7: INITIALIZE VECTORSTORE
+# ==========================================
 
-        vectorstore.save_local(str(index_folder))
+if "vectorstore" not in st.session_state:
 
-        print("\nFAISS index saved successfully!")
+    with st.spinner("Loading PDF knowledge base..."):
 
-        print("New PDFs processed:", len(new_files))
+        try:
+            st.session_state.vectorstore = process_pdfs()
 
-        print(
-            "Total vectors stored:",
+        except Exception as e:
+            st.error(f"Error loading PDFs: {e}")
+            st.stop()
+
+
+vectorstore = st.session_state.vectorstore
+
+
+# ==========================================
+# STEP 8: SIDEBAR
+# ==========================================
+
+with st.sidebar:
+
+    st.header("📁 PDF Knowledge Base")
+
+    st.write("Total PDF files:", len(pdf_files))
+
+    if vectorstore is not None:
+
+        st.success("FAISS Index Ready")
+
+        st.write(
+            "Total vectors:",
             vectorstore.index.ntotal
         )
 
     else:
 
-        print("No readable text found in new PDFs.")
+        st.warning("No indexed documents available.")
 
-else:
+    if st.button("🔄 Refresh PDFs"):
 
-    print("\nNo new PDF documents found.")
+        st.session_state.pop("vectorstore", None)
 
-
-# ==========================================
-# STEP 10: SUMMARY
-# ==========================================
-
-print("\n========== SUMMARY ==========")
-
-print("Total PDFs in data folder:", len(pdf_files))
-
-print("Previously indexed PDFs:", len(indexed_files))
-
-print("New PDFs detected:", len(new_files))
-
-if vectorstore is not None:
-
-    print(
-        "Total vectors in FAISS:",
-        vectorstore.index.ntotal
-    )
-
-print("=============================")
-
-# ==========================================
-# STEP 5: GET USER QUESTION
-# ==========================================
-
-question = input("\nEnter your question: ").strip()
-
-if not question:
-    raise ValueError("Question cannot be empty.")
+        st.rerun()
 
 
 # ==========================================
-# STEP 6: SEARCH FAISS
-# ==========================================
-
-results = vectorstore.similarity_search(
-    question,
-    k=3
-)
-
-
-# ==========================================
-# STEP 7: DISPLAY RETRIEVED CHUNKS
-# ==========================================
-
-print("\n========== SEARCH RESULTS ==========")
-
-if not results:
-    print("No matching documents found.")
-
-for index, doc in enumerate(results, start=1):
-
-    print(f"\nRESULT {index}")
-
-    print("Source:", Path(doc.metadata.get("source", "Unknown")).name)
-
-    page_number = doc.metadata.get("page")
-
-    if page_number is not None:
-        print("Page:", page_number + 1)
-
-    print("\nContent:")
-
-    print(doc.page_content)
-
-    print("-----------------------------------")
-
-    # ==========================================
-# STEP 8: PREPARE CONTEXT
-# ==========================================
-
-context = "\n\n".join(
-    doc.page_content
-    for doc in results
-)
-
-
-# ==========================================
-# CREATE PROMPT TEMPLATE
+# STEP 9: PROMPT TEMPLATE
 # ==========================================
 
 prompt = ChatPromptTemplate.from_messages([
@@ -316,30 +234,105 @@ prompt = ChatPromptTemplate.from_messages([
     )
 ])
 
+
 # ==========================================
-# STEP 9: GENERATE LLM ANSWER
+# STEP 10: CREATE CHAT HISTORY
 # ==========================================
 
-llm = ChatOpenAI(
-    model="gpt-4o-mini",
-    temperature=0,
-    api_key=api_key
+if "messages" not in st.session_state:
+
+    st.session_state.messages = []
+
+
+for message in st.session_state.messages:
+
+    with st.chat_message(message["role"]):
+
+        st.write(message["content"])
+
+        if message.get("sources"):
+
+            st.caption(
+                "Sources: " + ", ".join(message["sources"])
+            )
+
+
+# ==========================================
+# STEP 11: GET USER QUESTION
+# ==========================================
+
+question = st.chat_input(
+    "Ask a question about your PDFs..."
 )
 
-messages = prompt.format_messages(
-    context=context,
-    question=question
-)
 
-response = llm.invoke(messages)
+if question:
+
+    st.session_state.messages.append({
+        "role": "user",
+        "content": question
+    })
+
+    with st.chat_message("user"):
+        st.write(question)
 
 
-# ==========================================
-# STEP 10: DISPLAY ANSWER
-# ==========================================
+    # ======================================
+    # STEP 12: SEARCH FAISS
+    # ======================================
 
-print("\n========== AI ANSWER ==========\n")
+    with st.chat_message("assistant"):
 
-print("question:", question)
-print(response.content)
-print("Source: ", [Path(doc.metadata.get("source", "Unknown")).name for doc in results])
+        if vectorstore is None:
+
+            st.warning("Please add PDF files first.")
+
+        else:
+
+            with st.spinner("Searching PDFs..."):
+
+                try:
+
+                    results = vectorstore.similarity_search(
+                        question,
+                        k=3
+                    )
+
+                    context = "\n\n".join(
+                        doc.page_content
+                        for doc in results
+                    )
+
+                    messages = prompt.format_messages(
+                        context=context,
+                        question=question
+                    )
+
+                    response = llm.invoke(messages)
+
+                    answer = response.content
+
+                    st.write(answer)
+
+                    sources = sorted(set(
+                        Path(
+                            doc.metadata.get(
+                                "source", "Unknown"
+                            )
+                        ).name
+                        for doc in results
+                    ))
+
+                    st.caption(
+                        "Sources: " + ", ".join(sources)
+                    )
+
+                    st.session_state.messages.append({
+                        "role": "assistant",
+                        "content": answer,
+                        "sources": sources
+                    })
+
+                except Exception as e:
+
+                    st.error(f"Error: {e}")
