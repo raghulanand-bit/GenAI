@@ -1,0 +1,27 @@
+# Ignore everything
+*
+
+# Allow directories so Git can find Python files
+!*/
+
+# Track Python files
+!*.py
+
+# Track gitignore itself
+!.gitignore
+
+# Never track virtual environments
+venv/
+.venv/
+venv312/
+.venv312/
+
+# Ignore Python caches
+__pycache__/
+*.pyc
+
+# Ignore environment variables
+.env
+
+# Ignore Git editor folders
+.vscode/
